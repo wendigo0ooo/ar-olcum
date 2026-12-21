@@ -18,6 +18,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var startButton: MaterialButton
     private val handler = Handler(Looper.getMainLooper())
     private val recheckRunnable = Runnable { refreshStatus() }
+    private var checkAttempts = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,6 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        checkAttempts = 0
         refreshStatus()
     }
 
@@ -47,7 +49,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshStatus() {
         handler.removeCallbacks(recheckRunnable)
-        val status = ArAvailability.check(this)
+        var status = ArAvailability.check(this)
+        if (status == ArAvailability.Status.CHECKING) {
+            if (checkAttempts < MAX_CHECK_ATTEMPTS) {
+                checkAttempts += 1
+                handler.postDelayed(recheckRunnable, RECHECK_MS)
+            } else {
+                status = ArAvailability.Status.UNKNOWN
+                checkAttempts = 0
+            }
+        } else {
+            checkAttempts = 0
+        }
 
         statusText.setText(
             when (status) {
@@ -72,10 +85,6 @@ class MainActivity : AppCompatActivity() {
         )
 
         startButton.isEnabled = status != ArAvailability.Status.CHECKING
-
-        if (status == ArAvailability.Status.CHECKING) {
-            handler.postDelayed(recheckRunnable, 600L)
-        }
     }
 
     private fun onStartClicked() {
@@ -125,5 +134,10 @@ class MainActivity : AppCompatActivity() {
             .setMessage(message)
             .setPositiveButton(R.string.dialog_close, null)
             .show()
+    }
+
+    companion object {
+        private const val RECHECK_MS = 600L
+        private const val MAX_CHECK_ATTEMPTS = 20
     }
 }

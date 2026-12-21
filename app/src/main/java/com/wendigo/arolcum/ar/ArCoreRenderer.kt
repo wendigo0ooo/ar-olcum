@@ -18,16 +18,23 @@ import com.google.ar.core.TrackingState as ArTrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
 import com.wendigo.arolcum.core.Measurement
 import com.wendigo.arolcum.core.Vec3
-import kotlin.math.abs
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
+/**
+ * ARCore oturumunu sürer: kamera arka planını çizer, dokunuşları hit-test ile
+ * [Anchor]'a bağlar ve her karede ölçüm anlık görüntüsünü [MeasureState]'e yayımlar.
+ *
+ * Tüm genel (public) üyeler GL iş parçacığında okunur/yazılır; dışarıdan gelen
+ * çağrılar (`handleTap`, `reset`, `pause`) GLSurfaceView.queueEvent üzerinden
+ * GL iş parçacığına taşınır.
+ */
 class ArCoreRenderer(
     private val session: Session,
     private val state: MeasureState
 ) : GLSurfaceView.Renderer {
     private val backgroundRenderer = CameraBackgroundRenderer()
-    private val placements = mutableListOf<PlacedPoint>()
+    private val placements = ArrayList<PlacedPoint>(MAX_POINTS)
     private val projection = FloatArray(16)
     private val view = FloatArray(16)
     private val viewProjection = FloatArray(16)
@@ -37,6 +44,9 @@ class ArCoreRenderer(
 
     @Volatile
     var onHitMiss: ((HitFailure) -> Unit)? = null
+
+    @Volatile
+    var onFatalError: ((Exception) -> Unit)? = null
 
     @Volatile
     var sessionResumed: Boolean = false
@@ -49,16 +59,14 @@ class ArCoreRenderer(
     var viewportHeight = 0
         private set
 
-    private var pendingTapX = 0f
-    private var pendingTapY = 0f
-    private var pendingTapAt = 0L
-    private var pendingTap = false
+    private val pendingTaps = ArrayDeque<TapEvent>()
 
-    private var lastDisplayWidth = -1
-    private var lastDisplayHeight = -1
-    private var lastDisplayRotation = -1
+    private var appliedDisplayWidth = -1
+    private var appliedDisplayHeight = -1
+    private var appliedDisplayRotation = -1
     private var frameCount = 0
     private var planeCount = 0
+    private var wasResumed = false
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
@@ -74,107 +82,127 @@ class ArCoreRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         if (!sessionResumed || viewportWidth <= 0 || viewportHeight <= 0) {
-            pendingTap = false
+            wasResumed = false
+            pendingTaps.clear()
             return
         }
-
-        if (lastDisplayWidth != viewportWidth ||
-            lastDisplayHeight != viewportHeight ||
-            lastDisplayRotation != displayRotation
-        ) {
-            session.setDisplayGeometry(displayRotation, viewportWidth, viewportHeight)
-            lastDisplayWidth = viewportWidth
-            lastDisplayHeight = viewportHeight
-            lastDisplayRotation = displayRotation
+        if (!wasResumed) {
+            // Oturum duraklatılıp yeniden başlatıldı: görüntü geometrisini tazele.
+            wasResumed = true
+            appliedDisplayWidth = -1
+            appliedDisplayHeight = -1
+            appliedDisplayRotation = -1
         }
+        applyDisplayGeometryIfNeeded()
 
         val frame = try {
             session.update()
         } catch (exception: CameraNotAvailableException) {
+            reportFatalError(exception)
+            return
+        } catch (exception: Exception) {
+            reportFatalError(exception)
             return
         }
 
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-        GLES20.glDisable(GLES20.GL_CULL_FACE)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-        backgroundRenderer.draw(frame)
+        drawCameraBackground(frame)
 
         val camera = frame.camera
-        camera.getProjectionMatrix(projection, 0, 0.1f, 100.0f)
+        camera.getProjectionMatrix(projection, 0, NEAR_PLANE_M, FAR_PLANE_M)
         camera.getViewMatrix(view, 0)
         Matrix.multiplyMM(viewProjection, 0, projection, 0, view, 0)
 
-        if (frameCount % 30 == 0) {
-            planeCount = session.getAllTrackables(Plane::class.java)
-                .count { it.trackingState == ArTrackingState.TRACKING }
-        }
-        frameCount += 1
+        updatePlaneCount()
+        drainPendingTaps(frame)
 
-        if (pendingTap) {
-            pendingTap = false
-            if (SystemClock.elapsedRealtime() - pendingTapAt <= TAP_TIMEOUT_MS) {
-                processTap(frame, pendingTapX, pendingTapY)
-            }
-        }
-
-        var anchorUnstable = false
-        var anchorRemoved = false
-        val points = ArrayList<Vec3>(placements.size)
-        val iterator = placements.iterator()
-        while (iterator.hasNext()) {
-            val placement = iterator.next()
-            when (placement.anchor.trackingState) {
-                ArTrackingState.TRACKING -> {
-                    points.add(anchorPosition(placement.anchor))
-                }
-
-                ArTrackingState.STOPPED -> {
-                    placement.anchor.detach()
-                    iterator.remove()
-                    anchorUnstable = true
-                    anchorRemoved = true
-                }
-
-                else -> {
-                    anchorUnstable = true
-                    points.add(anchorPosition(placement.anchor))
-                }
-            }
-        }
-        if (anchorRemoved) {
+        val sample = samplePlacements()
+        if (sample.anchorLost) {
             onHitMiss?.invoke(HitFailure.ANCHOR_LOST)
         }
 
-        val distance = if (points.size >= 2) {
-            Measurement.distance(points[0], points[1])
+        val distance = if (sample.points.size >= 2) {
+            Measurement.distance(sample.points[0], sample.points[1])
         } else {
             0.0
         }
-        val quality = if (points.size >= 2) {
-            qualityFor(placements, distance, anchorUnstable)
+        val quality = if (sample.points.size >= 2) {
+            MeasureRules.qualityFor(sample.kinds, distance, sample.anchorUnstable)
         } else {
             MeasureQuality.HIGH
         }
 
         state.publish(
-            viewProjection = viewProjection.copyOf(),
+            viewProjection = viewProjection,
             width = viewportWidth,
             height = viewportHeight,
-            points = points,
+            points = sample.points,
             distanceMeters = distance,
             quality = quality,
             tracking = mapTracking(camera),
-            planeCount = planeCount,
-            frozen = points.size >= 2
+            planeCount = planeCount
         )
     }
 
+    /** GL iş parçacığından çağrılmalıdır. */
     fun handleTap(x: Float, y: Float, tapAt: Long) {
-        pendingTapX = x
-        pendingTapY = y
-        pendingTapAt = tapAt
-        pendingTap = true
+        if (pendingTaps.size >= MAX_PENDING_TAPS) {
+            pendingTaps.removeFirst()
+        }
+        pendingTaps.addLast(TapEvent(x = x, y = y, at = tapAt))
     }
+
+    /** GL iş parçacığından çağrılmalıdır. */
+    fun reset() {
+        clearPlacements()
+    }
+
+    private fun reportFatalError(exception: Exception) {
+        Log.e(TAG, "AR oturumu güncellenemedi", exception)
+        sessionResumed = false
+        onFatalError?.invoke(exception)
+    }
+
+    private fun drainPendingTaps(frame: Frame) {
+        val now = SystemClock.elapsedRealtime()
+        var processed = 0
+        while (pendingTaps.isNotEmpty() && processed < MAX_POINTS) {
+            val tap = pendingTaps.removeFirst()
+            if (now - tap.at > TAP_TIMEOUT_MS) continue
+            processTap(frame, tap.x, tap.y)
+            processed += 1
+        }
+    }
+
+    private fun applyDisplayGeometryIfNeeded() {
+        if (appliedDisplayWidth == viewportWidth &&
+            appliedDisplayHeight == viewportHeight &&
+            appliedDisplayRotation == displayRotation
+        ) {
+            return
+        }
+        session.setDisplayGeometry(displayRotation, viewportWidth, viewportHeight)
+        appliedDisplayWidth = viewportWidth
+        appliedDisplayHeight = viewportHeight
+        appliedDisplayRotation = displayRotation
+    }
+
+    private fun drawCameraBackground(frame: Frame) {
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        backgroundRenderer.draw(frame)
+    }
+
+    private fun updatePlaneCount() {
+        if (frameCount % PLANE_COUNT_INTERVAL_FRAMES == 0) {
+            planeCount = trackedPlaneCount()
+        }
+        frameCount += 1
+    }
+
+    private fun trackedPlaneCount(): Int =
+        session.getAllTrackables(Plane::class.java)
+            .count { it.trackingState == ArTrackingState.TRACKING }
 
     private fun processTap(frame: Frame, x: Float, y: Float) {
         if (frame.camera.trackingState != ArTrackingState.TRACKING) {
@@ -189,38 +217,19 @@ class ArCoreRenderer(
             return
         }
         logHits(hits)
+
         val candidate = selectCandidate(hits)
         if (candidate == null) {
-            val trackingPlanes = session.getAllTrackables(Plane::class.java)
-                .count { it.trackingState == ArTrackingState.TRACKING }
-            onHitMiss?.invoke(failureFor(hits, trackingPlanes))
+            onHitMiss?.invoke(failureFor(hits, trackedPlaneCount()))
             return
         }
 
+        // İki nokta ölçümü tamamlandıysa yeni dokunuş yeni ölçüm başlatır.
+        if (placements.size >= MAX_POINTS) {
+            clearPlacements()
+        }
+
         val hit = hits[candidate.index]
-        val trackable = hit.trackable
-        val inPolygon = trackable is Plane && trackable.isPoseInPolygon(hit.hitPose)
-        Log.d(
-            TAG,
-            "selected=${candidate.kind} distance=${hit.distance} polygon=$inPolygon"
-        )
-
-        if (placements.size >= 2) {
-            clearPlacement()
-        }
-
-        val first = placements.firstOrNull()
-        if (first != null) {
-            val firstIsPlane = first.kind == HitKind.PLANE
-            val nextIsPlane = candidate.kind == HitKind.PLANE
-            if (firstIsPlane != nextIsPlane &&
-                abs(hit.distance - first.hitDistance) > MIXED_SURFACE_MAX_GAP_M
-            ) {
-                onHitMiss?.invoke(HitFailure.SURFACE_MISMATCH)
-                return
-            }
-        }
-
         val anchor = try {
             hit.createAnchor()
         } catch (exception: Exception) {
@@ -228,86 +237,61 @@ class ArCoreRenderer(
             return
         }
 
-        placements.add(
-            PlacedPoint(
-                anchor = anchor,
-                quality = if (candidate.kind == HitKind.PLANE && inPolygon) {
-                    MeasureQuality.HIGH
-                } else {
-                    MeasureQuality.LOW
-                },
-                kind = candidate.kind,
-                planeId = candidate.planeId,
-                hitDistance = hit.distance
-            )
-        )
-        val position = anchorPosition(anchor)
-        Log.d(
-            TAG,
-            "placed=${placements.size} point=${position.x},${position.y},${position.z}"
-        )
+        placements.add(PlacedPoint(anchor = anchor, kind = candidate.kind))
+        Log.d(TAG, "placed=${placements.size} kind=${candidate.kind} distance=${hit.distance}")
     }
 
     private fun selectCandidate(hits: List<HitResult>): HitCandidate? {
         val candidates = ArrayList<HitCandidate>(hits.size)
         hits.forEachIndexed { index, hit ->
             val trackable = hit.trackable
-            if (trackable.trackingState != ArTrackingState.TRACKING) {
-                return@forEachIndexed
-            }
-            if (!isDistanceUsable(hit)) {
-                return@forEachIndexed
-            }
+            if (trackable.trackingState != ArTrackingState.TRACKING) return@forEachIndexed
+            if (!isDistanceUsable(hit)) return@forEachIndexed
             val kind = when (trackable) {
                 is Plane -> HitKind.PLANE
                 is DepthPoint -> HitKind.DEPTH
                 is Point -> HitKind.POINT
                 else -> return@forEachIndexed
             }
-            if (kind == HitKind.PLANE &&
-                trackable is Plane &&
-                !trackable.isPoseInPolygon(hit.hitPose)
-            ) {
+            if (trackable is Plane && !trackable.isPoseInPolygon(hit.hitPose)) {
                 return@forEachIndexed
             }
-            candidates.add(
-                HitCandidate(
-                    index = index,
-                    kind = kind,
-                    distance = hit.distance,
-                    planeId = if (kind == HitKind.PLANE) System.identityHashCode(trackable) else 0
-                )
-            )
+            candidates.add(HitCandidate(index = index, kind = kind, distance = hit.distance))
         }
         return HitSelector.choose(candidates)
     }
 
-    private fun qualityFor(
-        placements: List<PlacedPoint>,
-        distance: Double,
-        anchorUnstable: Boolean
-    ): MeasureQuality {
-        if (!distance.isFinite() ||
-            distance < MIN_MEASUREMENT_M ||
-            distance > MAX_MEASUREMENT_M
-        ) {
-            return MeasureQuality.UNRELIABLE
-        }
-        if (anchorUnstable) return MeasureQuality.LOW
+    private fun samplePlacements(): PlacementSample {
+        var anchorUnstable = false
+        var anchorLost = false
+        val points = ArrayList<Vec3>(placements.size)
+        val kinds = ArrayList<HitKind>(placements.size)
+        val iterator = placements.iterator()
+        while (iterator.hasNext()) {
+            val placement = iterator.next()
+            when (placement.anchor.trackingState) {
+                ArTrackingState.TRACKING -> {
+                    points.add(anchorPosition(placement.anchor))
+                    kinds.add(placement.kind)
+                }
 
-        val differentPlanes =
-            placements.size >= 2 &&
-                placements[0].kind == HitKind.PLANE &&
-                placements[1].kind == HitKind.PLANE &&
-                placements[0].planeId != placements[1].planeId
-        return if (placements.any { it.quality == MeasureQuality.LOW } || differentPlanes) {
-            MeasureQuality.LOW
-        } else {
-            MeasureQuality.HIGH
+                ArTrackingState.STOPPED -> {
+                    placement.anchor.detach()
+                    iterator.remove()
+                    anchorLost = true
+                }
+
+                else -> {
+                    anchorUnstable = true
+                    points.add(anchorPosition(placement.anchor))
+                    kinds.add(placement.kind)
+                }
+            }
         }
+        return PlacementSample(points, kinds, anchorUnstable, anchorLost)
     }
 
-    private fun clearPlacement() {
+    private fun clearPlacements() {
         placements.forEach { it.anchor.detach() }
         placements.clear()
         state.clear()
@@ -372,26 +356,9 @@ class ArCoreRenderer(
                 is Point -> "point"
                 else -> trackable.javaClass.simpleName
             }
-            val polygon = trackable is Plane && trackable.isPoseInPolygon(hit.hitPose)
-            "$kind@${"%.3f".format(hit.distance)}m(polygon=$polygon)"
+            "$kind@${"%.3f".format(hit.distance)}m"
         }
         Log.d(TAG, "hits=$summary")
-    }
-
-    fun reset() {
-        clearPlacement()
-    }
-
-    fun pause() {
-        pendingTap = false
-        lastDisplayWidth = -1
-        lastDisplayHeight = -1
-        lastDisplayRotation = -1
-    }
-
-    fun release() {
-        clearPlacement()
-        backgroundRenderer.release()
     }
 
     private fun mapTracking(camera: Camera): TrackingState {
@@ -410,21 +377,33 @@ class ArCoreRenderer(
 
     private data class PlacedPoint(
         val anchor: Anchor,
-        val quality: MeasureQuality,
-        val kind: HitKind,
-        val planeId: Int,
-        val hitDistance: Float
+        val kind: HitKind
+    )
+
+    private data class TapEvent(
+        val x: Float,
+        val y: Float,
+        val at: Long
+    )
+
+    private data class PlacementSample(
+        val points: List<Vec3>,
+        val kinds: List<HitKind>,
+        val anchorUnstable: Boolean,
+        val anchorLost: Boolean
     )
 
     private companion object {
         const val TAG = "ArMeasure"
+        const val MAX_POINTS = 2
+        const val NEAR_PLANE_M = 0.1f
+        const val FAR_PLANE_M = 100.0f
         const val MIN_HIT_DISTANCE_M = 0.1f
         const val MAX_HIT_DISTANCE_M = 12.0f
         const val MIN_DEPTH_DISTANCE_M = 0.1f
         const val MAX_DEPTH_DISTANCE_M = 8.0f
-        const val MIN_MEASUREMENT_M = 0.005
-        const val MAX_MEASUREMENT_M = 12.0
-        const val MIXED_SURFACE_MAX_GAP_M = 0.30f
         const val TAP_TIMEOUT_MS = 500L
+        const val PLANE_COUNT_INTERVAL_FRAMES = 30
+        const val MAX_PENDING_TAPS = 16
     }
 }

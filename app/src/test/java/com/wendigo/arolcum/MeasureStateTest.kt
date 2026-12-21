@@ -23,8 +23,7 @@ class MeasureStateTest {
             distanceMeters = 1.0,
             quality = MeasureQuality.HIGH,
             tracking = TrackingState.TRACKING,
-            planeCount = 2,
-            frozen = true
+            planeCount = 2
         )
 
         assertEquals(2, state.snapshot.points.size)
@@ -32,12 +31,34 @@ class MeasureStateTest {
         assertEquals(MeasureQuality.HIGH, state.snapshot.quality)
         assertEquals(TrackingState.TRACKING, state.snapshot.tracking)
         assertEquals(2, state.snapshot.planeCount)
-        assertTrue(state.snapshot.frozen)
         assertEquals(1080, state.viewportWidth)
         assertEquals(1920, state.viewportHeight)
         assertEquals(1080, state.frame.viewportWidth)
         assertEquals(1920, state.frame.viewportHeight)
         assertTrue(state.snapshot.hasMeasurement)
+    }
+
+    @Test
+    fun publishCopiesArraysAndLists() {
+        val state = MeasureState()
+        val points = mutableListOf(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0))
+        val matrix = FloatArray(16).also { it[0] = 1f }
+
+        state.publish(
+            viewProjection = matrix,
+            width = 100,
+            height = 200,
+            points = points,
+            distanceMeters = 1.0,
+            quality = MeasureQuality.HIGH,
+            tracking = TrackingState.TRACKING,
+            planeCount = 1
+        )
+        points.clear()
+        matrix[0] = 99f
+
+        assertEquals(2, state.snapshot.points.size)
+        assertEquals(1.0, state.frame.viewProjection[0].toDouble(), 0.0)
     }
 
     @Test
@@ -61,7 +82,7 @@ class MeasureStateTest {
         assertEquals(MeasureQuality.HIGH, state.snapshot.quality)
         assertEquals(TrackingState.TRACKING, state.snapshot.tracking)
         assertEquals(1, state.snapshot.planeCount)
-        assertFalse(state.snapshot.frozen)
+        assertFalse(state.snapshot.hasMeasurement)
         assertEquals(100, state.viewportWidth)
         assertEquals(200, state.viewportHeight)
     }

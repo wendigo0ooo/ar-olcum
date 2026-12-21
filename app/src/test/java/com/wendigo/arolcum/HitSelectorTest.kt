@@ -4,43 +4,70 @@ import com.wendigo.arolcum.ar.HitCandidate
 import com.wendigo.arolcum.ar.HitKind
 import com.wendigo.arolcum.ar.HitSelector
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class HitSelectorTest {
     @Test
-    fun nearestDepthWinsOverBackgroundPlane() {
+    fun emptyCandidatesReturnNull() {
+        assertNull(HitSelector.choose(emptyList()))
+    }
+
+    @Test
+    fun nearestPlaneWins() {
         val candidates = listOf(
-            candidate(0, HitKind.DEPTH, 0.25f),
-            candidate(1, HitKind.PLANE, 3.5f, planeId = 7)
+            candidate(0, HitKind.PLANE, 1.0f),
+            candidate(1, HitKind.DEPTH, 1.2f),
+            candidate(2, HitKind.POINT, 2.0f)
         )
 
         assertEquals(0, HitSelector.choose(candidates)?.index ?: -1)
     }
 
     @Test
-    fun nearPlaneWinsOverDepthTie() {
+    fun planeWithinSnapDistanceBeatsCloserDepth() {
         val candidates = listOf(
-            candidate(0, HitKind.DEPTH, 1.02f),
-            candidate(1, HitKind.PLANE, 1.0f, planeId = 7)
+            candidate(0, HitKind.DEPTH, 1.00f),
+            candidate(1, HitKind.PLANE, 1.10f)
         )
 
         assertEquals(1, HitSelector.choose(candidates)?.index ?: -1)
     }
 
     @Test
-    fun depthWinsWhenPlaneIsClearlyBehind() {
+    fun objectDepthFarInFrontOfPlaneWins() {
         val candidates = listOf(
-            candidate(0, HitKind.PLANE, 2.0f, planeId = 7),
-            candidate(1, HitKind.DEPTH, 1.2f)
+            candidate(0, HitKind.DEPTH, 1.00f),
+            candidate(1, HitKind.PLANE, 1.25f)
+        )
+
+        assertEquals(0, HitSelector.choose(candidates)?.index ?: -1)
+    }
+
+    @Test
+    fun planeWithinSnapDistanceBeatsCloserPoint() {
+        val candidates = listOf(
+            candidate(0, HitKind.POINT, 0.90f),
+            candidate(1, HitKind.PLANE, 1.00f)
         )
 
         assertEquals(1, HitSelector.choose(candidates)?.index ?: -1)
     }
 
     @Test
-    fun depthWinsOverVeryClosePoint() {
+    fun pointWinsWhenPlaneIsClearlyBehind() {
         val candidates = listOf(
-            candidate(0, HitKind.POINT, 0.3f),
+            candidate(0, HitKind.POINT, 0.50f),
+            candidate(1, HitKind.PLANE, 2.00f)
+        )
+
+        assertEquals(0, HitSelector.choose(candidates)?.index ?: -1)
+    }
+
+    @Test
+    fun depthBeatsCloserPointWhenNoPlane() {
+        val candidates = listOf(
+            candidate(0, HitKind.POINT, 0.30f),
             candidate(1, HitKind.DEPTH, 0.36f)
         )
 
@@ -50,34 +77,24 @@ class HitSelectorTest {
     @Test
     fun pointWinsWhenDepthIsFarBehind() {
         val candidates = listOf(
-            candidate(0, HitKind.POINT, 0.3f),
-            candidate(1, HitKind.DEPTH, 1.2f)
+            candidate(0, HitKind.POINT, 0.30f),
+            candidate(1, HitKind.DEPTH, 1.20f)
         )
 
         assertEquals(0, HitSelector.choose(candidates)?.index ?: -1)
     }
 
     @Test
-    fun nearestPlaneWinsWithoutCloserDepth() {
+    fun nearestDepthWinsWithoutPlane() {
         val candidates = listOf(
-            candidate(0, HitKind.PLANE, 1.0f, planeId = 7),
-            candidate(1, HitKind.DEPTH, 1.4f)
+            candidate(0, HitKind.DEPTH, 0.25f),
+            candidate(1, HitKind.POINT, 0.30f)
         )
 
         assertEquals(0, HitSelector.choose(candidates)?.index ?: -1)
     }
 
-    @Test
-    fun emptyCandidatesReturnNull() {
-        assertEquals(null, HitSelector.choose(emptyList()))
-    }
-
-    private fun candidate(
-        index: Int,
-        kind: HitKind,
-        distance: Float,
-        planeId: Int = 0
-    ): HitCandidate {
-        return HitCandidate(index = index, kind = kind, distance = distance, planeId = planeId)
+    private fun candidate(index: Int, kind: HitKind, distance: Float): HitCandidate {
+        return HitCandidate(index = index, kind = kind, distance = distance)
     }
 }

@@ -13,8 +13,7 @@ data class MeasureSnapshot(
     val distanceMeters: Double = 0.0,
     val quality: MeasureQuality = MeasureQuality.HIGH,
     val tracking: TrackingState = TrackingState.INITIALIZING,
-    val planeCount: Int = 0,
-    val frozen: Boolean = false
+    val planeCount: Int = 0
 ) {
     val hasMeasurement: Boolean
         get() = points.size >= 2
@@ -27,6 +26,10 @@ data class MeasureFrame(
     val snapshot: MeasureSnapshot = MeasureSnapshot()
 )
 
+/**
+ * GL iş parçacığının her karede yayımladığı son ölçüm durumu. UI ve overlay bu
+ * değişmez (immutable) anlık görüntüyü okur; kare referansı volatile'dır.
+ */
 class MeasureState {
     @Volatile
     var frame: MeasureFrame = MeasureFrame()
@@ -52,33 +55,30 @@ class MeasureState {
         distanceMeters: Double,
         quality: MeasureQuality,
         tracking: TrackingState,
-        planeCount: Int,
-        frozen: Boolean = false
+        planeCount: Int
     ) {
-        val snapshot = MeasureSnapshot(
-            points = points.toList(),
-            distanceMeters = distanceMeters,
-            quality = quality,
-            tracking = tracking,
-            planeCount = planeCount,
-            frozen = frozen
-        )
         frame = MeasureFrame(
             viewProjection = viewProjection.copyOf(),
             viewportWidth = width,
             viewportHeight = height,
-            snapshot = snapshot
+            snapshot = MeasureSnapshot(
+                points = points.toList(),
+                distanceMeters = distanceMeters,
+                quality = quality,
+                tracking = tracking,
+                planeCount = planeCount
+            )
         )
     }
 
     fun clear() {
         val current = frame
-        val snapshot = current.snapshot.copy(
-            points = emptyList(),
-            distanceMeters = 0.0,
-            quality = MeasureQuality.HIGH,
-            frozen = false
+        frame = current.copy(
+            snapshot = current.snapshot.copy(
+                points = emptyList(),
+                distanceMeters = 0.0,
+                quality = MeasureQuality.HIGH
+            )
         )
-        frame = current.copy(snapshot = snapshot)
     }
 }

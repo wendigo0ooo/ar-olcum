@@ -178,10 +178,17 @@ if manifest is not None:
             "MainActivity.kt",
             "MeasureActivity.kt",
             "ar/ArCoreRenderer.kt",
-            "ar/HitSelector.kt",
+            "ar/ArAvailability.kt",
             "ar/CameraBackgroundRenderer.kt",
-            "ar/MeasureState.kt",
             "ar/HitFailure.kt",
+            "ar/HitSelector.kt",
+            "ar/MeasureRules.kt",
+            "ar/MeasureState.kt",
+            "ar/TrackingState.kt",
+            "core/Measurement.kt",
+            "core/Projection.kt",
+            "core/Units.kt",
+            "core/Vec3.kt",
             "ui/OverlayView.kt",
         ]
         for source in required_sources:
@@ -208,8 +215,8 @@ if not gradle_path.exists():
 else:
     gradle = gradle_path.read_text(encoding="utf-8")
     required_gradle = [
-        ("versionCode = 7", "versionCode 7"),
-        ('versionName = "0.5.5"', 'versionName "0.5.5"'),
+        ("versionCode = 8", "versionCode 8"),
+        ('versionName = "0.6.0"', 'versionName "0.6.0"'),
         ("compileSdk = 34", "compileSdk 34"),
         ("minSdk = 24", "minSdk 24"),
         ("targetSdk = 34", "targetSdk 34"),

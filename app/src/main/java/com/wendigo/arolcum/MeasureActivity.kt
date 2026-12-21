@@ -10,12 +10,14 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
@@ -23,7 +25,11 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.updatePadding
 import com.google.android.material.button.MaterialButton
 import com.google.ar.core.Config
 import com.google.ar.core.Session
@@ -38,9 +44,15 @@ import com.wendigo.arolcum.core.UnitSystem
 import com.wendigo.arolcum.core.Units
 import com.wendigo.arolcum.ui.OverlayView
 
+/**
+ * AR ölçüm ekranı. Ekran tam ekrandan (edge-to-edge) çizilir; böylece dokunuş
+ * koordinatları, GL yüzeyi ve ARCore görüntü alanı birebir aynı piksel uzayındadır.
+ */
 class MeasureActivity : AppCompatActivity() {
     private lateinit var surface: GLSurfaceView
     private lateinit var overlay: OverlayView
+    private lateinit var topBar: View
+    private lateinit var bottomPanel: View
     private lateinit var trackingText: TextView
     private lateinit var measureHint: TextView
     private lateinit var distanceText: TextView
@@ -57,6 +69,7 @@ class MeasureActivity : AppCompatActivity() {
     private var sessionResumed = false
     private var activityResumed = false
     private var arFailed = false
+    private var sessionErrorShown = false
     private var permissionRequestInFlight = false
     private var permissionDialogVisible = false
     private var unitSystem = UnitSystem.METRIC
@@ -66,24 +79,19 @@ class MeasureActivity : AppCompatActivity() {
     private val uiTicker = object : Runnable {
         override fun run() {
             renderUi()
-            handler.postDelayed(this, 200L)
+            handler.postDelayed(this, UI_REFRESH_MS)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.statusBarColor = Color.BLACK
-        window.navigationBarColor = Color.BLACK
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
-
+        configureWindow()
         setContentView(R.layout.activity_measure)
 
         surface = findViewById(R.id.surface)
         overlay = findViewById(R.id.overlay)
+        topBar = findViewById(R.id.topBar)
+        bottomPanel = findViewById(R.id.bottomPanel)
         trackingText = findViewById(R.id.trackingText)
         measureHint = findViewById(R.id.measureHint)
         distanceText = findViewById(R.id.distanceText)
@@ -93,6 +101,8 @@ class MeasureActivity : AppCompatActivity() {
         copyButton = findViewById(R.id.btnCopy)
         shareButton = findViewById(R.id.btnShare)
 
+        applySystemBarInsets()
+
         unitSystem = if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_IMPERIAL, false)) {
             UnitSystem.IMPERIAL
         } else {
@@ -101,29 +111,7 @@ class MeasureActivity : AppCompatActivity() {
 
         overlay.state = state
         overlay.unitSystem = unitSystem
-        overlay.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    tapDownX = event.x
-                    tapDownY = event.y
-                    true
-                }
-
-                MotionEvent.ACTION_UP -> {
-                    val slop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
-                    val dx = event.x - tapDownX
-                    val dy = event.y - tapDownY
-                    if (dx * dx + dy * dy <= slop * slop) {
-                        requestHit(event.x, event.y)
-                        view.performClick()
-                    }
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> true
-                else -> true
-            }
-        }
+        overlay.setOnTouchListener { view, event -> onOverlayTouch(view, event) }
 
         findViewById<MaterialButton>(R.id.btnBack).setOnClickListener { finish() }
         unitButton.setOnClickListener { toggleUnit() }
@@ -142,14 +130,15 @@ class MeasureActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        overlay.active = true
         if (hasCameraPermission()) {
             if (session == null && !arFailed) {
                 setupAr()
             }
+            resumeAr()
         } else if (!permissionRequestInFlight) {
             showPermissionDialog()
         }
-        resumeAr()
         handler.removeCallbacks(uiTicker)
         handler.post(uiTicker)
     }
@@ -162,13 +151,8 @@ class MeasureActivity : AppCompatActivity() {
     override fun onPause() {
         handler.removeCallbacks(uiTicker)
         activityResumed = false
-        if (sessionResumed) {
-            renderer?.sessionResumed = false
-            surface.onPause()
-            renderer?.pause()
-            session?.pause()
-            sessionResumed = false
-        }
+        overlay.active = false
+        pauseAr()
         super.onPause()
     }
 
@@ -178,7 +162,6 @@ class MeasureActivity : AppCompatActivity() {
         if (::surface.isInitialized) {
             surface.onPause()
         }
-        renderer?.pause()
         if (sessionResumed) {
             session?.pause()
             sessionResumed = false
@@ -198,11 +181,80 @@ class MeasureActivity : AppCompatActivity() {
         if (requestCode != REQ_CAMERA) return
         permissionRequestInFlight = false
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            setupAr()
-            if (activityResumed) resumeAr()
+            if (activityResumed) {
+                setupAr()
+                resumeAr()
+            }
         } else {
             showPermissionDialog()
         }
+    }
+
+    private fun configureWindow() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
+
+    private fun applySystemBarInsets() {
+        val insetsType = WindowInsetsCompat.Type.systemBars() or
+            WindowInsetsCompat.Type.displayCutout()
+
+        val topLeft = topBar.paddingLeft
+        val topTop = topBar.paddingTop
+        val topRight = topBar.paddingRight
+        ViewCompat.setOnApplyWindowInsetsListener(topBar) { view, insets ->
+            val bars = insets.getInsets(insetsType)
+            view.updatePadding(
+                left = topLeft + bars.left,
+                top = topTop + bars.top,
+                right = topRight + bars.right
+            )
+            insets
+        }
+
+        val panelLeft = bottomPanel.paddingLeft
+        val panelRight = bottomPanel.paddingRight
+        val panelBottom = bottomPanel.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(bottomPanel) { view, insets ->
+            val bars = insets.getInsets(insetsType)
+            view.updatePadding(
+                left = panelLeft + bars.left,
+                right = panelRight + bars.right,
+                bottom = panelBottom + bars.bottom
+            )
+            insets
+        }
+    }
+
+    private fun onOverlayTouch(view: View, event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                tapDownX = event.x
+                tapDownY = event.y
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val slop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+                val dx = event.x - tapDownX
+                val dy = event.y - tapDownY
+                if (dx * dx + dy * dy <= slop * slop) {
+                    requestHit(event.x, event.y)
+                    view.performClick()
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> Unit
+        }
+        return true
     }
 
     private fun hasCameraPermission(): Boolean {
@@ -223,7 +275,6 @@ class MeasureActivity : AppCompatActivity() {
         val newSession = try {
             Session(this)
         } catch (exception: Exception) {
-            arFailed = true
             showSessionError(exception)
             return
         }
@@ -247,7 +298,6 @@ class MeasureActivity : AppCompatActivity() {
             }
         } catch (exception: Exception) {
             newSession.close()
-            arFailed = true
             showSessionError(exception)
             return
         }
@@ -256,9 +306,10 @@ class MeasureActivity : AppCompatActivity() {
         val newRenderer = ArCoreRenderer(newSession, state)
         newRenderer.displayRotation = displayRotation()
         newRenderer.onHitMiss = { reason ->
-            runOnUiThread {
-                showHitMiss(reason)
-            }
+            runOnUiThread { showHitMiss(reason) }
+        }
+        newRenderer.onFatalError = { exception ->
+            runOnUiThread { showSessionError(exception) }
         }
         renderer = newRenderer
 
@@ -288,30 +339,30 @@ class MeasureActivity : AppCompatActivity() {
         sessionResumed = true
     }
 
+    private fun pauseAr() {
+        if (!sessionResumed) return
+        renderer?.sessionResumed = false
+        surface.onPause()
+        session?.pause()
+        sessionResumed = false
+    }
+
     private fun renderUi() {
         if (!::trackingText.isInitialized) return
 
         val snapshot = state.snapshot
-        trackingText.setText(
-            if (snapshot.frozen) {
-                R.string.measure_tracking_frozen
-            } else {
-                trackingStatusText(snapshot.tracking, snapshot.planeCount)
-            }
-        )
+        trackingText.setText(trackingStatusText(snapshot.tracking, snapshot.planeCount))
 
-        if (snapshot.hasMeasurement) {
-            distanceText.text = Units.formatLength(snapshot.distanceMeters, unitSystem)
+        distanceText.text = if (snapshot.hasMeasurement) {
+            Units.formatLength(snapshot.distanceMeters, unitSystem)
         } else {
-            distanceText.setText(R.string.measure_dash)
+            getString(R.string.measure_dash)
         }
 
         measureHint.setText(
-            when {
-                snapshot.points.isEmpty() -> R.string.measure_hint_start
-                snapshot.points.size == 1 && snapshot.frozen -> R.string.measure_hint_frozen
-                snapshot.points.size == 1 -> R.string.measure_hint_second
-                snapshot.frozen -> R.string.measure_hint_done_frozen
+            when (snapshot.points.size) {
+                0 -> R.string.measure_hint_start
+                1 -> R.string.measure_hint_second
                 else -> R.string.measure_hint_done
             }
         )
@@ -373,7 +424,6 @@ class MeasureActivity : AppCompatActivity() {
             HitFailure.NO_HIT -> R.string.measure_no_hit
             HitFailure.OUTSIDE_PLANE -> R.string.measure_outside_plane
             HitFailure.OUT_OF_RANGE -> R.string.measure_out_of_range
-            HitFailure.SURFACE_MISMATCH -> R.string.measure_surface_mismatch
             HitFailure.ANCHOR_LOST -> R.string.measure_anchor_lost
         }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
@@ -383,15 +433,13 @@ class MeasureActivity : AppCompatActivity() {
         val currentRenderer = renderer ?: return
         val overlayWidth = overlay.width
         val overlayHeight = overlay.height
-        val viewportWidth = currentRenderer.viewportWidth
-        val viewportHeight = currentRenderer.viewportHeight
-        if (overlayWidth <= 0 || overlayHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) {
-            return
-        }
-        val scaleX = viewportWidth.toFloat() / overlayWidth
-        val scaleY = viewportHeight.toFloat() / overlayHeight
+        if (overlayWidth <= 0 || overlayHeight <= 0) return
+        val viewportWidth = currentRenderer.viewportWidth.takeIf { it > 0 } ?: overlayWidth
+        val viewportHeight = currentRenderer.viewportHeight.takeIf { it > 0 } ?: overlayHeight
+        val xPx = x * viewportWidth.toFloat() / overlayWidth.toFloat()
+        val yPx = y * viewportHeight.toFloat() / overlayHeight.toFloat()
         val tapAt = SystemClock.elapsedRealtime()
-        surface.queueEvent { currentRenderer.handleTap(x * scaleX, y * scaleY, tapAt) }
+        surface.queueEvent { currentRenderer.handleTap(xPx, yPx, tapAt) }
     }
 
     private fun toggleUnit() {
@@ -409,8 +457,10 @@ class MeasureActivity : AppCompatActivity() {
     }
 
     private fun resetMeasurement() {
-        state.clear()
-        renderer?.let { currentRenderer ->
+        val currentRenderer = renderer
+        if (currentRenderer == null) {
+            state.clear()
+        } else {
             surface.queueEvent { currentRenderer.reset() }
         }
         renderUi()
@@ -480,8 +530,11 @@ class MeasureActivity : AppCompatActivity() {
     }
 
     private fun showSessionError(exception: Exception) {
-        val detail = exception.localizedMessage
-            ?: exception.javaClass.simpleName
+        if (sessionErrorShown || isFinishing) return
+        sessionErrorShown = true
+        arFailed = true
+        pauseAr()
+        val detail = exception.localizedMessage ?: exception.javaClass.simpleName
         AlertDialog.Builder(this)
             .setTitle(R.string.measure_session_error_title)
             .setMessage(getString(R.string.measure_session_error, detail))
@@ -497,5 +550,6 @@ class MeasureActivity : AppCompatActivity() {
         private const val REQ_CAMERA = 2001
         private const val PREFS = "ar_olcum"
         private const val KEY_IMPERIAL = "unit_imperial"
+        private const val UI_REFRESH_MS = 200L
     }
 }

@@ -11,10 +11,16 @@ import android.view.View
 import androidx.core.content.ContextCompat
 import com.wendigo.arolcum.R
 import com.wendigo.arolcum.ar.MeasureState
+import com.wendigo.arolcum.core.Projection
 import com.wendigo.arolcum.core.UnitSystem
 import com.wendigo.arolcum.core.Units
-import com.wendigo.arolcum.core.Vec3
+import kotlin.math.max
 
+/**
+ * Kamera görüntüsünün üzerine çizilen katman: nişangâh, ölçüm noktaları, aralarındaki
+ * çizgi ve mesafe etiketi. Noktaların ekran konumları, GL iş parçacığının yayımladığı
+ * güncel görünüm-projeksiyon matrisiyle her karede yeniden hesaplanır.
+ */
 class OverlayView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -31,6 +37,13 @@ class OverlayView @JvmOverloads constructor(
         set(value) {
             field = value
             invalidate()
+        }
+
+    /** Etkinlik duraklatıldığında kare döngüsünü durdurmak için false yapılır. */
+    var active: Boolean = true
+        set(value) {
+            field = value
+            if (value) invalidate()
         }
 
     private val density = resources.displayMetrics.density
@@ -62,6 +75,7 @@ class OverlayView @JvmOverloads constructor(
     private val labelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = ContextCompat.getColor(context, R.color.overlay_text)
         textSize = 16f * scaledDensity
+        textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
@@ -72,7 +86,7 @@ class OverlayView @JvmOverloads constructor(
             drawCrosshair(canvas)
             drawMeasurement(canvas, currentState)
         }
-        if (isShown && windowVisibility == VISIBLE) {
+        if (active && isShown && windowVisibility == VISIBLE) {
             postInvalidateOnAnimation()
         }
     }
@@ -101,19 +115,20 @@ class OverlayView @JvmOverloads constructor(
         val snapshot = frame.snapshot
         if (snapshot.points.isEmpty()) return
 
-        val viewProjection = frame.viewProjection
         val viewportWidth = frame.viewportWidth.takeIf { it > 0 } ?: width
         val viewportHeight = frame.viewportHeight.takeIf { it > 0 } ?: height
+        val scaleX = width.toFloat() / viewportWidth.toFloat()
+        val scaleY = height.toFloat() / viewportHeight.toFloat()
+
         val projected = ArrayList<PointF>(snapshot.points.size)
         for (point in snapshot.points) {
-            val projectedPoint = project(point, viewProjection, viewportWidth, viewportHeight)
-                ?: continue
-            projected.add(
-                PointF(
-                    projectedPoint.x * width.toFloat() / viewportWidth.toFloat(),
-                    projectedPoint.y * height.toFloat() / viewportHeight.toFloat()
-                )
-            )
+            val screen = Projection.toScreen(
+                point = point,
+                viewProjection = frame.viewProjection,
+                width = viewportWidth,
+                height = viewportHeight
+            ) ?: continue
+            projected.add(PointF(screen.x * scaleX, screen.y * scaleY))
         }
         if (projected.isEmpty()) return
 
@@ -138,43 +153,21 @@ class OverlayView @JvmOverloads constructor(
         val textWidth = labelTextPaint.measureText(text)
         val metrics = labelTextPaint.fontMetrics
         val textHeight = metrics.descent - metrics.ascent
-        val centerX = (first.x + second.x) / 2f
-        val centerY = (first.y + second.y) / 2f
         val paddingX = dp(10f)
         val paddingY = dp(6f)
+        val margin = dp(6f)
 
-        val rect = RectF(
-            centerX - textWidth / 2f - paddingX,
-            centerY - textHeight / 2f - paddingY,
-            centerX + textWidth / 2f + paddingX,
-            centerY + textHeight / 2f + paddingY
-        )
+        val halfWidth = textWidth / 2f + paddingX
+        val halfHeight = textHeight / 2f + paddingY
+        val minX = halfWidth + margin
+        val minY = halfHeight + margin
+        val cx = ((first.x + second.x) / 2f).coerceIn(minX, max(minX, width - halfWidth - margin))
+        val cy = ((first.y + second.y) / 2f).coerceIn(minY, max(minY, height - halfHeight - margin))
+
+        val rect = RectF(cx - halfWidth, cy - halfHeight, cx + halfWidth, cy + halfHeight)
         canvas.drawRoundRect(rect, dp(12f), dp(12f), labelBgPaint)
         val baseline = rect.centerY() - (metrics.ascent + metrics.descent) / 2f
-        canvas.drawText(text, centerX, baseline, labelTextPaint)
-    }
-
-    private fun project(point: Vec3, viewProjection: FloatArray, width: Int, height: Int): PointF? {
-        if (viewProjection.size < 16) return null
-        val x = point.x.toFloat()
-        val y = point.y.toFloat()
-        val z = point.z.toFloat()
-
-        val clipX =
-            viewProjection[0] * x + viewProjection[4] * y + viewProjection[8] * z + viewProjection[12]
-        val clipY =
-            viewProjection[1] * x + viewProjection[5] * y + viewProjection[9] * z + viewProjection[13]
-        val clipW =
-            viewProjection[3] * x + viewProjection[7] * y + viewProjection[11] * z + viewProjection[15]
-
-        if (clipW <= 0.0001f) return null
-
-        val ndcX = clipX / clipW
-        val ndcY = clipY / clipW
-        return PointF(
-            (ndcX * 0.5f + 0.5f) * width,
-            (1f - (ndcY * 0.5f + 0.5f)) * height
-        )
+        canvas.drawText(text, cx, baseline, labelTextPaint)
     }
 
     private fun dp(value: Float): Float = value * density
