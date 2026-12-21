@@ -29,7 +29,7 @@ class ProjectionTest {
     @Test
     fun perspectiveWClipsAndScales() {
         // clipW = -z: z = -2 -> clipW = 2; x = 1 -> ndcX = 0.5
-        val viewProjection = identity().also { it[11] = -1f }
+        val viewProjection = perspective()
 
         val projected = Projection.toScreen(Vec3(1.0, 0.0, -2.0), viewProjection, 100, 200)
 
@@ -41,7 +41,7 @@ class ProjectionTest {
     @Test
     fun pointBehindCameraReturnsNull() {
         // clipW = -z: z = +2 -> clipW = -2
-        val viewProjection = identity().also { it[11] = -1f }
+        val viewProjection = perspective()
 
         assertNull(Projection.toScreen(Vec3(0.0, 0.0, 2.0), viewProjection, 100, 200))
     }
@@ -52,6 +52,11 @@ class ProjectionTest {
         assertNull(Projection.toScreen(Vec3(0.0, 0.0, 0.0), identity(), 0, 200))
         assertNull(Projection.toScreen(Vec3(0.0, 0.0, 0.0), identity(), 100, 0))
         assertNull(Projection.toScreen(Vec3(0.0, 0.0, 0.0), FloatArray(8), 100, 200))
+    }
+
+    private fun perspective(): FloatArray = identity().also {
+        it[11] = -1f
+        it[15] = 0f
     }
 
     private fun identity(): FloatArray = floatArrayOf(
